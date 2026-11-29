@@ -49,6 +49,20 @@ const (
 	EventAborted  = "TransferAborted"
 )
 
+// Netting-path events. The window event carries the compression achieved, so a
+// treasury dashboard can report liquidity saved without re-deriving it.
+const (
+	EventObligationSubmitted = "ObligationSubmitted"
+	EventWindowSettled       = "WindowSettled"
+)
+
+// Compliance events. The projector turns these into a view an auditor reads
+// without querying a peer per beneficiary.
+const (
+	EventAttestationIssued  = "AttestationIssued"
+	EventAttestationRevoked = "AttestationRevoked"
+)
+
 // Transfer is one remittance with two legs that must settle together or not at
 // all.
 //
@@ -75,8 +89,12 @@ type Transfer struct {
 	PayoutCcy       string `json:"payoutCcy"`
 	PayoutPayeeRef  string `json:"payoutPayeeRef"` // salted hash of the payee, never PII
 
-	QuoteID   string `json:"quoteID"`
-	ExpiresAt int64  `json:"expiresAt"` // Unix seconds; bounded by the FX quote's own expiry
+	QuoteID string `json:"quoteID"`
+	// Quote is the signed rate this transfer was created at, kept in full so
+	// the terms can be re-checked by anyone reading the ledger rather than
+	// taken on trust from an ID.
+	Quote     Quote `json:"quote"`
+	ExpiresAt int64 `json:"expiresAt"` // Unix seconds; bounded by the FX quote's own expiry
 
 	State string `json:"state"`
 
@@ -91,31 +109,8 @@ type Transfer struct {
 	ResolvedAt int64 `json:"resolvedAt"` // set when SETTLED or ABORTED
 }
 
-// Balance is one account's holding in one currency, in integer minor units.
-//
-// The account is an MSP ID for an institution, or an opaque payee reference for
-// a beneficiary. Available funds are Total - Locked, and the invariant
-// 0 <= Locked <= Total holds after every operation.
-//
-// Phase 0 keeps this minimal map inside the settlement contract. Phase 1
-// replaces it with the token and pool contracts; the state machine does not
-// change when it does.
-type Balance struct {
-	Account string `json:"account"`
-	Ccy     string `json:"ccy"`
-	Total   uint64 `json:"total"`
-	Locked  uint64 `json:"locked"`
-}
-
-// Available returns the unlocked portion of the balance.
-func (b Balance) Available() uint64 {
-	if b.Locked > b.Total {
-		// Unreachable while the invariant holds; guard against underflow rather
-		// than wrapping to a huge number if it ever breaks.
-		return 0
-	}
-	return b.Total - b.Locked
-}
+// Balances live in journal.go: value is never written to an account directly,
+// only posted as a double-entry movement and folded into AccountBalance.
 
 // stateChangeEvent is the payload emitted on every state change. Fields are a
 // fixed struct, not a map, so the serialised bytes are identical on every
@@ -133,3 +128,16 @@ type stateChangeEvent struct {
 	ProofHash       string `json:"proofHash"`
 	At              int64  `json:"at"`
 }
+
+// EventPolicyActivated fires when a policy change clears maker-checker. The
+// projector turns it into an audit trail of who proposed and who approved
+// every limit the system has ever operated under.
+const EventPolicyActivated = "PolicyActivated"
+
+// Voucher events, for the projector and the beneficiary's own view of where
+// their money is bound.
+const (
+	EventVoucherIssued   = "VoucherIssued"
+	EventVoucherRedeemed = "VoucherRedeemed"
+	EventVoucherRefunded = "VoucherRefunded"
+)

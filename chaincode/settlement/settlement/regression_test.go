@@ -1,6 +1,9 @@
 package settlement
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Regression tests for defects found in review. Each one failed against the
 // code as it stood before the fix, with the mock stub reproducing Fabric's real
@@ -51,21 +54,30 @@ func TestCommit_SameCurrencyBothLegs_IsExact(t *testing.T) {
 	}
 
 	// Payout org: +4,000,000 from the sender leg, −1,000,000 on the payout leg.
-	if got := l.balance(payoutOrg, inr); got.Total != 10_000_000+senderAmt-payoutAmt || got.Locked != 0 {
-		t.Fatalf("payout bank = %+v, want total %d locked 0", got, 10_000_000+senderAmt-payoutAmt)
+	wantPayout := int64(10_000_000) + int64(senderAmt) - int64(payoutAmt)
+	if got := l.balance(payoutOrg, inr).Balance; got != wantPayout {
+		t.Fatalf("payout bank = %d, want %d", got, wantPayout)
 	}
-	if got := l.balance(senderOrg, inr); got.Total != 10_000_000-senderAmt {
-		t.Fatalf("sender = %+v, want total %d", got, 10_000_000-senderAmt)
+	if got := l.balance(senderOrg, inr).Balance; got != int64(10_000_000)-int64(senderAmt) {
+		t.Fatalf("sender = %d, want %d", got, int64(10_000_000)-int64(senderAmt))
 	}
-	if got := l.balance(payeeRef, inr); got.Total != payoutAmt {
-		t.Fatalf("payee = %+v, want total %d", got, payoutAmt)
+	if got := l.balance(payeeRef, inr).Balance; got != int64(payoutAmt) {
+		t.Fatalf("payee = %d, want %d", got, payoutAmt)
+	}
+	if got := l.locked("SAMECCY", inr); got != 0 {
+		t.Fatalf("escrow still holds %d after settlement", got)
 	}
 
-	// Conservation: nothing created, nothing destroyed.
-	total := l.balance(senderOrg, inr).Total + l.balance(payoutOrg, inr).Total + l.balance(payeeRef, inr).Total
-	if total != 20_000_000 {
-		t.Fatalf("total INR in the system is %d, want 20000000", total)
+	// Conservation, two ways. First the holders: 20,000,000 was issued and all
+	// of it is still somewhere.
+	held := l.balance(senderOrg, inr).Balance +
+		l.balance(payoutOrg, inr).Balance +
+		l.balance(payeeRef, inr).Balance
+	if held != 20_000_000 {
+		t.Fatalf("holders have %d INR between them, want 20000000", held)
 	}
+	// Then the whole ledger, issuance included, which must net to exactly zero.
+	l.assertBooksBalance()
 }
 
 // The sending org alone must not be able to lock the payout org's funds. Before
@@ -78,10 +90,10 @@ func TestPrepare_WithoutAccept_Fails(t *testing.T) {
 	err := l.prepare(senderOrg, transferID)
 	requireErrContains(t, err, "Prepare requires ACCEPTED")
 
-	if got := l.balance(payoutOrg, inr).Locked; got != 0 {
+	if got := l.locked(transferID, inr); got != 0 {
 		t.Fatalf("payout bank funds locked without its consent: %d", got)
 	}
-	if got := l.balance(senderOrg, aed).Locked; got != 0 {
+	if got := l.locked(transferID, aed); got != 0 {
 		t.Fatalf("sender funds locked before acceptance: %d", got)
 	}
 }
@@ -153,5 +165,188 @@ func TestFailedCall_WritesNothing(t *testing.T) {
 	}
 	if got := l.transfer(transferID).State; got != StatePrepared {
 		t.Fatalf("state = %s after a failed call, want %s", got, StatePrepared)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Query functions used by the gateway and the operator views
+// ---------------------------------------------------------------------------
+
+func TestListTransfers_ReturnsEveryTransferInKeyOrder(t *testing.T) {
+	l := fundedLedger(t)
+
+	if got, err := l.sc.ListTransfers(l.as(senderOrg)); err != nil || len(got) != 0 {
+		t.Fatalf("empty ledger: got %d transfers, err %v — want 0 and no error", len(got), err)
+	}
+
+	for _, id := range []string{"TP-C", "TP-A", "TP-B"} {
+		if err := l.create(senderOrg, id, senderLeg, aed,
+			payoutLeg, inr, quoteID, expiresAt, payoutOrg, payeeRef); err != nil {
+			t.Fatalf("CreateTransfer %s: %v", id, err)
+		}
+	}
+
+	got, err := l.sc.ListTransfers(l.as(senderOrg))
+	if err != nil {
+		t.Fatalf("ListTransfers: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d transfers, want 3", len(got))
+	}
+	// Key order, not insertion order — the same order a peer would return.
+	for i, want := range []string{"TP-A", "TP-B", "TP-C"} {
+		if got[i].TransferID != want {
+			t.Fatalf("position %d is %s, want %s", i, got[i].TransferID, want)
+		}
+		if got[i].State != StateCaptured {
+			t.Fatalf("%s state = %s, want %s", got[i].TransferID, got[i].State, StateCaptured)
+		}
+	}
+
+	// It reflects state changes, not just creations.
+	if err := l.accept(payoutOrg, "TP-A"); err != nil {
+		t.Fatalf("Accept TP-A: %v", err)
+	}
+	got, _ = l.sc.ListTransfers(l.as(senderOrg))
+	if got[0].State != StateAccepted {
+		t.Fatalf("TP-A state = %s after Accept, want %s", got[0].State, StateAccepted)
+	}
+}
+
+func TestListBalances_ReturnsSeededAccounts(t *testing.T) {
+	l := fundedLedger(t)
+
+	got, err := l.sc.ListBalances(l.as(senderOrg))
+	if err != nil {
+		t.Fatalf("ListBalances: %v", err)
+	}
+	// Two holders plus the two issuance counter-accounts they were issued
+	// against: under double entry, money entering the system is a movement too.
+	if len(got) != 4 {
+		t.Fatalf("got %d accounts, want 4 (2 holders + 2 issuance)", len(got))
+	}
+
+	byKey := map[string]int64{}
+	for _, b := range got {
+		byKey[b.Account+"/"+b.Ccy] = b.Balance
+	}
+	if byKey[senderOrg+"/"+aed] != 1_000_000 {
+		t.Fatalf("sender AED = %d, want 1000000", byKey[senderOrg+"/"+aed])
+	}
+	if byKey[payoutOrg+"/"+inr] != 10_000_000 {
+		t.Fatalf("payout INR = %d, want 10000000", byKey[payoutOrg+"/"+inr])
+	}
+
+	// A settled transfer adds the beneficiary's balance to the listing.
+	readyToCommit(t, l)
+	if err := l.commit(payoutOrg, transferID); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	got, _ = l.sc.ListBalances(l.as(senderOrg))
+	names := map[string]bool{}
+	for _, b := range got {
+		names[b.Account+"/"+b.Ccy] = true
+	}
+	for _, want := range []string{
+		senderOrg + "/" + aed, payoutOrg + "/" + aed,
+		payoutOrg + "/" + inr, payeeRef + "/" + inr,
+		IssuanceAccount(aed) + "/" + aed, IssuanceAccount(inr) + "/" + inr,
+	} {
+		if !names[want] {
+			t.Fatalf("account %s missing from the listing", want)
+		}
+	}
+	l.assertBooksBalance()
+}
+
+// The listing must not leak a transfer the caller is not party to being hidden
+// — it is a full-ledger view by design, which is what a regulator observer
+// needs. This records that intent so a future change does not silently alter it.
+func TestListTransfers_IsAFullLedgerView(t *testing.T) {
+	l := fundedLedger(t)
+	mustCreate(t, l)
+
+	got, err := l.sc.ListTransfers(l.as(otherOrg))
+	if err != nil {
+		t.Fatalf("ListTransfers as a non-party: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("non-party sees %d transfers, want 1 — this is a read-only ledger view", len(got))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Input bounds (Phase A hardening)
+// ---------------------------------------------------------------------------
+
+// Unbounded caller-controlled strings are written to every peer's disk and kept
+// forever. The gateway validates too, but the CLI talks to the peer directly,
+// so the contract has to be the one that holds.
+func TestCreateTransfer_RejectsOversizedAndMalformedInput(t *testing.T) {
+	l := fundedLedger(t)
+	long := strings.Repeat("x", 300)
+
+	for _, tc := range []struct {
+		name, want                        string
+		id, sCcy, pCcy, quote, org, payee string
+	}{
+		{"oversized transferID", "transferID is 300 bytes",
+			long, aed, inr, quoteID, payoutOrg, payeeRef},
+		// create() appends the transfer ID when dealing the quote, so the
+		// reported length is the composed one. The check being exercised is
+		// still the cap itself.
+		{"oversized quoteID", "the maximum is 64",
+			"ok-1", aed, inr, long, payoutOrg, payeeRef},
+		{"oversized payeeRef", "payoutPayeeRef is 300 bytes",
+			"ok-2", aed, inr, quoteID, payoutOrg, long},
+		{"space in transferID", "contains ' '",
+			"has space", aed, inr, quoteID, payoutOrg, payeeRef},
+		{"newline in transferID", "contains '\\n'",
+			"a\nb", aed, inr, quoteID, payoutOrg, payeeRef},
+		{"lowercase currency", "must be three capital letters",
+			"ok-3", "aed", inr, quoteID, payoutOrg, payeeRef},
+		{"four-letter currency", "must be three letters",
+			"ok-4", "AEDX", inr, quoteID, payoutOrg, payeeRef},
+		{"empty payout currency", "must be three letters",
+			"ok-5", aed, "", quoteID, payoutOrg, payeeRef},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := l.create(senderOrg, tc.id, senderLeg, tc.sCcy,
+				payoutLeg, tc.pCcy, tc.quote, expiresAt, tc.org, tc.payee)
+			requireErrContains(t, err, tc.want)
+		})
+	}
+
+	// Nothing above was written.
+	got, err := l.sc.ListTransfers(l.as(senderOrg))
+	if err != nil {
+		t.Fatalf("ListTransfers: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("%d transfers were written by rejected calls", len(got))
+	}
+}
+
+func TestCreateTransfer_AcceptsRealisticIdentifiers(t *testing.T) {
+	l := fundedLedger(t)
+	// The shapes the demo and the scripts actually use, including the colon in
+	// a salted-hash reference and the dots an MSP ID may carry.
+	if err := l.create(senderOrg, "TP-UAE-IN-1793876626", senderLeg, aed,
+		payoutLeg, inr, "quote-2026-11-06.0001", expiresAt, payoutOrg,
+		"sha256:8f14e45fceea167a5a36dedd4bea2543c0ffee"); err != nil {
+		t.Fatalf("a realistic transfer was rejected: %v", err)
+	}
+	if got := l.transfer("TP-UAE-IN-1793876626").State; got != StateCaptured {
+		t.Fatalf("state = %s, want %s", got, StateCaptured)
+	}
+}
+
+func TestSeedBalance_RejectsMalformedCurrency(t *testing.T) {
+	l := newLedger(t, t0)
+	requireErrContains(t, l.seed(senderOrg, "aed", 100), "must be three capital letters")
+	requireErrContains(t, l.seed(senderOrg, "RUPEES", 100), "must be three letters")
+	requireErrContains(t, l.seed(senderOrg, "", 100), "must be three letters")
+	if got := l.balance(senderOrg, aed).Balance; got != 0 {
+		t.Fatalf("a rejected seed credited %d", got)
 	}
 }

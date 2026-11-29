@@ -243,6 +243,15 @@ footer a { color: var(--accent); }
       illustration of how the system would behave. Re-run the scripts and you get
       these states back.
     </p>
+    <p class="lede" style="border-left:3px solid var(--accent);padding-left:1rem">
+      <b>Superseded in part.</b> This page records a Phase 0 run, when balances were
+      mutable records with a <span class="mono-inline">locked</span> field. Phase B replaced
+      that with a double-entry journal: value is posted as immutable entries, balances are a
+      fold of them, and a lock is a real movement into an <span class="mono-inline">escrow:&lt;transferID&gt;</span>
+      account. The settlement behaviour and every refusal below still hold — the figures are
+      from a real run — but the balance <i>shape</i> has changed. See
+      <a href="../SETTLEMENT_FLOW.md">SETTLEMENT_FLOW.md</a> §8.
+    </p>
     <div class="provenance">
       <div class="prov-cell">
         <span class="prov-k">Run</span>
@@ -487,7 +496,91 @@ after Abort — state <span class="ok">"ABORTED"</span>
 <section>
   <div class="wrap">
     <div class="sec-head">
-      <span class="eyebrow">Claim 04 — modelled, on synthetic data</span>
+      <span class="eyebrow">Claim 04 — measured on the ledger</span>
+      <h2>Netting, so the shared balance stops being a hot key</h2>
+      <p>
+        The two-phase commit above is atomic and it serialises: every transfer writes the
+        payer's balance key, so concurrent transfers collide on MVCC and adding peers does
+        not help — the contention is on the key, not the CPU. An obligation writes no
+        balance at all. These figures come from
+        <code>./network/demo-netting.sh</code> against the live network.
+      </p>
+    </div>
+
+    <div class="figures">
+      <div class="figure">
+        <span class="figure-v">94.44%</span>
+        <span class="figure-k">Of gross never moved</span>
+        <span class="figure-n">1,800,000 fils obligated across 6 transfers, 100,000 actually settled</span>
+      </div>
+      <div class="figure">
+        <span class="figure-v">1</span>
+        <span class="figure-k">Posting, not 12</span>
+        <span class="figure-n">Six obligations settled in one journal movement; the unnetted path writes two per transfer</span>
+      </div>
+      <div class="figure">
+        <span class="figure-v">3 / 3</span>
+        <span class="figure-k">Simultaneous pairs committed</span>
+        <span class="figure-n">Each round submitted one obligation per institution at the same moment; none was invalidated</span>
+      </div>
+    </div>
+
+    <p class="step-note" style="border-left:3px solid var(--pending); padding-left:.8rem">
+      <strong>Correction, 17 November 2026.</strong> Conservation figures read from
+      <code>ListBalances</code> are only trustworthy when the ledger held ten accounts or
+      fewer: DRUNIX's range queries silently return at most ten rows, which was found later
+      and is written up in
+      <a href="../DRUNIX_RANGE_QUERY_BUG.md">DRUNIX_RANGE_QUERY_BUG.md</a>. The netting
+      figures on this page folded three or four accounts in one currency and are unaffected;
+      the Phase&nbsp;B claim of balanced books across ten accounts is withdrawn, because ten
+      is exactly the limit.
+    </p>
+
+    <p class="step-note">
+      Every account moved by exactly its net position — Org1MSP by −100,000 and Org2MSP by
+      +100,000 — and the script derives those expected positions from the obligations the
+      chain actually recorded, not from what it intended to submit. That check matters more
+      than it looks: double entry does <strong>not</strong> catch a wrong net. Doubling both
+      sides of a posting leaves the books perfectly balanced while settling the wrong
+      figure, which was confirmed by injecting exactly that fault.
+    </p>
+
+    <p class="step-note">
+      The live run also refused to close a window that was still accruing. That guard is
+      what makes the closing range query immune to phantom reads: a window may only be
+      closed once it is in the past, and a submission always lands in the window its own
+      timestamp names, so the key range is frozen before anything reads it. Time does the
+      locking, so there is nothing to lock.
+    </p>
+
+    <p class="step-note">
+      <strong>Three institutions, not two.</strong> Bilateral netting only cancels what
+      happens to flow both ways. Live, a cycle — Org1 owes Org2, Org2 owes Org3, Org3 owes
+      Org1, all the same amount — settles by writing <em>no balance at all</em>: zero
+      postings, not one. No two of those obligations offset each other, so bilateral
+      netting cannot find it. And in a chain, the intermediary's position nets to zero and
+      it drops out entirely, so value passes from Org1 straight to Org3 — two institutions
+      with no obligation between them. PlatformOrg takes part in both while running no peer
+      of its own: it signs with its own identity and borrows another org's Lite Peer as
+      transport.
+    </p>
+
+    <p class="step-note">
+      <strong>What this does not show.</strong> It compresses the value that
+      <em>moves</em>, not the collateral held while a window is open — cover is checked
+      against gross outgoing, and freeing collateral needs bilateral credit limits that do
+      not exist here. Parallelism is across institutions, not within one: two obligations
+      from the same bank contend on its exposure record and one is invalidated. That was
+      observed on this network before it was written down, when four submissions fired
+      back to back left exactly one survivor. No throughput figure is claimed.
+    </p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">Claim 05 — modelled, on synthetic data</span>
       <h2>Pooling and netting, at matched risk</h2>
       <p>
         These come from the forecasting notebook, not from the ledger. The data is

@@ -8,11 +8,11 @@ import (
 	"strconv"
 
 	"github.com/hyperledger/fabric-contract-api-go/v2/contractapi"
+	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/queryresult"
 )
 
 const (
 	transferKeyPrefix = "transfer"
-	balanceKeyPrefix  = "balance"
 )
 
 // SmartContract implements the Phase 0 settlement two-phase commit.
@@ -42,22 +42,29 @@ func (s *SmartContract) CreateTransfer(
 	senderCcy string,
 	payoutLegAmount uint64,
 	payoutCcy string,
-	quoteID string,
+	quote Quote,
+	quoteSignature string,
 	expiresAt int64,
 	payoutOrg string,
 	payoutPayeeRef string,
 ) error {
-	for _, f := range []struct{ name, value string }{
-		{"transferID", transferID},
-		{"senderCcy", senderCcy},
-		{"payoutCcy", payoutCcy},
-		{"quoteID", quoteID},
-		{"payoutOrg", payoutOrg},
-		{"payoutPayeeRef", payoutPayeeRef},
-	} {
-		if err := requireNonEmpty(f.name, f.value); err != nil {
-			return err
-		}
+	if err := requireID("transferID", transferID, maxIDLen); err != nil {
+		return err
+	}
+	if err := requireID("quoteID", quote.QuoteID, maxIDLen); err != nil {
+		return err
+	}
+	if err := requireID("payoutOrg", payoutOrg, maxIDLen); err != nil {
+		return err
+	}
+	if err := requireID("payoutPayeeRef", payoutPayeeRef, maxPayeeRef); err != nil {
+		return err
+	}
+	if err := requireCcy("senderCcy", senderCcy); err != nil {
+		return err
+	}
+	if err := requireCcy("payoutCcy", payoutCcy); err != nil {
+		return err
 	}
 	// Zero legs are meaningless and would let a caller settle nothing while
 	// occupying a transfer ID. Negative amounts cannot be expressed: the
@@ -85,6 +92,12 @@ func (s *SmartContract) CreateTransfer(
 		return fmt.Errorf(
 			"payoutPayeeRef %q must not be a party to the transfer", payoutPayeeRef)
 	}
+	// issuance: and escrow: are the journal's own counter-accounts. A payee
+	// that could pose as one could be credited from thin air, or drain another
+	// transfer's locked funds.
+	if isReservedAccount(payoutPayeeRef) {
+		return fmt.Errorf("payoutPayeeRef %q uses a reserved account prefix", payoutPayeeRef)
+	}
 
 	key, err := transferKey(ctx, transferID)
 	if err != nil {
@@ -102,12 +115,36 @@ func (s *SmartContract) CreateTransfer(
 	if err != nil {
 		return err
 	}
+
+	// The rate is checked before anything is written. A transfer may only
+	// exist at a rate an oracle signed, recently, applied to these exact two
+	// legs — see quote.go for why all three conditions are needed.
+	if err := verifyQuote(ctx, quote, quoteSignature,
+		senderCcy, senderLegAmount, payoutCcy, payoutLegAmount, now); err != nil {
+		return fmt.Errorf("quote rejected: %w", err)
+	}
+	// A quote is a dealt rate, not a standing one. Allowing reuse would let a
+	// sender take one favourable quote and keep spending it while the market
+	// moved away from it, which is precisely the exposure the expiry is meant
+	// to bound.
+	if err := consumeQuote(ctx, quote.QuoteID, transferID, now); err != nil {
+		return err
+	}
+
 	if expiresAt <= now {
 		return fmt.Errorf("expiresAt %d is not in the future (tx time %d)", expiresAt, now)
 	}
 	// An unbounded expiry would let an accepted transfer hold the counterparty's
 	// funds indefinitely, since a prepared transfer can only be aborted once it
 	// has expired.
+	// Operating limits. Checked at creation, because a transfer outside policy
+	// should never exist to be accepted: refusing it later would mean a
+	// counterparty had already agreed to something the channel does not permit.
+	if err := checkTransferAgainstPolicy(ctx, senderOrg, payoutOrg, senderCcy,
+		senderLegAmount, expiresAt, now); err != nil {
+		return fmt.Errorf("policy refused: %w", err)
+	}
+
 	if expiresAt > now+MaxSettlementWindowSeconds {
 		return fmt.Errorf(
 			"expiresAt %d is more than %d seconds ahead (tx time %d)",
@@ -123,7 +160,8 @@ func (s *SmartContract) CreateTransfer(
 		PayoutLegAmount: payoutLegAmount,
 		PayoutCcy:       payoutCcy,
 		PayoutPayeeRef:  payoutPayeeRef,
-		QuoteID:         quoteID,
+		QuoteID:         quote.QuoteID,
+		Quote:           quote,
 		ExpiresAt:       expiresAt,
 		State:           StateCaptured,
 		CreatedAt:       now,
@@ -214,14 +252,24 @@ func (s *SmartContract) Prepare(ctx contractapi.TransactionContextInterface, tra
 		return fmt.Errorf("transfer %q expired at %d (tx time %d)", transferID, t.ExpiresAt, now)
 	}
 
-	book := newBalanceBook(ctx)
-	if err := book.lock(t.SenderOrg, t.SenderCcy, t.SenderLegAmount); err != nil {
+	// Compliance before locking. A beneficiary who cannot be paid should never
+	// cause the counterparty's funds to be held for the settlement window.
+	if err := requireAttestations(ctx, t.PayoutPayeeRef, now); err != nil {
+		return fmt.Errorf("prepare refused: %w", err)
+	}
+
+	// A lock is a real movement into the transfer's escrow account, not a flag
+	// on a balance. Locked funds have left the payer, so "available" needs no
+	// arithmetic and no reconciliation.
+	escrow := EscrowAccount(t.TransferID)
+	j := newJournal(ctx)
+	if err := j.post(KindLock, t.TransferID, t.SenderOrg, escrow, t.SenderCcy, t.SenderLegAmount); err != nil {
 		return fmt.Errorf("lock sender leg: %w", err)
 	}
-	if err := book.lock(t.PayoutOrg, t.PayoutCcy, t.PayoutLegAmount); err != nil {
-		// Both locks are written in the same transaction, so a failure here
-		// discards the sender-leg lock along with everything else in the write
-		// set. There is no partial lock to unwind.
+	if err := j.post(KindLock, t.TransferID, t.PayoutOrg, escrow, t.PayoutCcy, t.PayoutLegAmount); err != nil {
+		// Both postings are in the same transaction, so a failure here discards
+		// the sender-leg entry with everything else in the write set. There is
+		// no half-locked state to unwind.
 		return fmt.Errorf("lock payout leg: %w", err)
 	}
 
@@ -275,15 +323,26 @@ func (s *SmartContract) Commit(ctx contractapi.TransactionContextInterface, tran
 		return fmt.Errorf("transfer %q proof hash mismatch: state was modified after prepare", transferID)
 	}
 
-	// Both legs move through ONE book, so the second leg reads balances the
-	// first leg already changed. Fabric's GetState does not see the current
-	// transaction's own writes, so without this the two legs would read stale
-	// values wherever they touch the same account and currency.
-	book := newBalanceBook(ctx)
-	if err := book.settle(t.SenderOrg, t.PayoutOrg, t.SenderCcy, t.SenderLegAmount); err != nil {
+	// Checked again here, and this is the one that matters: Prepare only
+	// locked funds, Commit moves them. An attestation revoked between the two
+	// phases — a sanctions hit arriving mid-settlement — has to stop the
+	// payout, and checking only at Prepare would leave a window as long as the
+	// settlement window in which it does not.
+	if err := requireAttestations(ctx, t.PayoutPayeeRef, now); err != nil {
+		return fmt.Errorf("commit refused: %w", err)
+	}
+
+	// Both legs move out of escrow through ONE journal, so the second posting
+	// sees what the first already wrote. Fabric's GetState does not show a
+	// transaction its own writes, so without that shared view two legs touching
+	// one account would each read the pre-transaction value and the second
+	// would discard the first.
+	escrow := EscrowAccount(t.TransferID)
+	j := newJournal(ctx)
+	if err := j.post(KindSettle, t.TransferID, escrow, t.PayoutOrg, t.SenderCcy, t.SenderLegAmount); err != nil {
 		return fmt.Errorf("settle sender leg: %w", err)
 	}
-	if err := book.settle(t.PayoutOrg, t.PayoutPayeeRef, t.PayoutCcy, t.PayoutLegAmount); err != nil {
+	if err := j.post(KindSettle, t.TransferID, escrow, t.PayoutPayeeRef, t.PayoutCcy, t.PayoutLegAmount); err != nil {
 		return fmt.Errorf("settle payout leg: %w", err)
 	}
 
@@ -337,11 +396,12 @@ func (s *SmartContract) Abort(ctx contractapi.TransactionContextInterface, trans
 	}
 
 	if t.State == StatePrepared {
-		book := newBalanceBook(ctx)
-		if err := book.release(t.SenderOrg, t.SenderCcy, t.SenderLegAmount); err != nil {
+		escrow := EscrowAccount(t.TransferID)
+		j := newJournal(ctx)
+		if err := j.post(KindRelease, t.TransferID, escrow, t.SenderOrg, t.SenderCcy, t.SenderLegAmount); err != nil {
 			return fmt.Errorf("release sender leg: %w", err)
 		}
-		if err := book.release(t.PayoutOrg, t.PayoutCcy, t.PayoutLegAmount); err != nil {
+		if err := j.post(KindRelease, t.TransferID, escrow, t.PayoutOrg, t.PayoutCcy, t.PayoutLegAmount); err != nil {
 			return fmt.Errorf("release payout leg: %w", err)
 		}
 	}
@@ -368,14 +428,57 @@ func (s *SmartContract) GetTransfer(ctx contractapi.TransactionContextInterface,
 	return &t, nil
 }
 
-// GetBalance returns an account's holding in one currency. An account with no
-// holdings reads as zero rather than as an error.
-func (s *SmartContract) GetBalance(ctx contractapi.TransactionContextInterface, account, ccy string) (*Balance, error) {
-	b, err := newBalanceBook(ctx).get(account, ccy)
+// GetBalance returns an account's position in one currency, folded from its
+// journal entries. An account with no history reads as zero rather than as an
+// error.
+func (s *SmartContract) GetBalance(ctx contractapi.TransactionContextInterface, account, ccy string) (*AccountBalance, error) {
+	b, err := newJournal(ctx).balance(account, ccy)
 	if err != nil {
 		return nil, err
 	}
 	return &b, nil
+}
+
+// ListTransfers returns every transfer on the ledger, in key order.
+//
+// Query-only. A range query inside a transaction that also writes would be
+// exposed to phantom reads — another transaction could insert a key into the
+// range between endorsement and validation — so nothing that changes state may
+// call this. It exists for the gateway and the operator views, which read.
+func (s *SmartContract) ListTransfers(ctx contractapi.TransactionContextInterface) ([]*Transfer, error) {
+	out := []*Transfer{}
+	err := forEachInRange(ctx, transferKeyPrefix, []string{}, func(kv *queryresult.KV) error {
+		var t Transfer
+		if err := json.Unmarshal(kv.GetValue(), &t); err != nil {
+			return fmt.Errorf("decode transfer at %q: %w", kv.GetKey(), err)
+		}
+		out = append(out, &t)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListBalances returns every account position on the ledger, in key order.
+//
+// Query-only, for the same reason as ListTransfers.
+func (s *SmartContract) ListBalances(ctx contractapi.TransactionContextInterface) ([]*AccountBalance, error) {
+	out := []*AccountBalance{}
+	err := forEachInRange(ctx, accountKeyPrefix, []string{}, func(kv *queryresult.KV) error {
+		var b AccountBalance
+		if err := json.Unmarshal(kv.GetValue(), &b); err != nil {
+			return fmt.Errorf("decode account at %q: %w", kv.GetKey(), err)
+		}
+		b.Balance = int64(b.Credits) - int64(b.Debits)
+		out = append(out, &b)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +493,7 @@ func (s *SmartContract) GetBalance(ctx contractapi.TransactionContextInterface, 
 // credit its own MSP ID, which keeps it from being a way to fabricate someone
 // else's balance, and it is removed when the token contract lands.
 func (s *SmartContract) SeedBalance(ctx contractapi.TransactionContextInterface, ccy string, amount uint64) error {
-	if err := requireNonEmpty("ccy", ccy); err != nil {
+	if err := requireCcy("ccy", ccy); err != nil {
 		return err
 	}
 	if amount == 0 {
@@ -400,156 +503,10 @@ func (s *SmartContract) SeedBalance(ctx contractapi.TransactionContextInterface,
 	if err != nil {
 		return err
 	}
-	book := newBalanceBook(ctx)
-	b, err := book.get(mspID, ccy)
-	if err != nil {
-		return err
-	}
-	total, err := addU64(b.Total, amount)
-	if err != nil {
-		return fmt.Errorf("credit %s %s: %w", mspID, ccy, err)
-	}
-	b.Total = total
-	return book.put(b)
-}
-
-// ---------------------------------------------------------------------------
-// balanceBook — a per-transaction view of balances
-// ---------------------------------------------------------------------------
-
-// balanceBook caches the balances a single invocation has already written, so
-// that a later read within the same transaction sees them.
-//
-// This matters because Fabric does not give chaincode read-your-writes.
-// txSimulator.SetState appends to the transaction's write set, while
-// queryExecutor.GetState reads the state database directly and never consults
-// it. Two legs that touch the same account and currency would therefore both
-// read the pre-transaction value, and the second write would silently discard
-// the first — creating or destroying value depending on the direction.
-//
-// One book is created per invocation and passed through every balance
-// operation of that invocation. It is never shared between transactions.
-type balanceBook struct {
-	ctx   contractapi.TransactionContextInterface
-	cache map[string]Balance
-}
-
-func newBalanceBook(ctx contractapi.TransactionContextInterface) *balanceBook {
-	return &balanceBook{ctx: ctx, cache: map[string]Balance{}}
-}
-
-// get returns this transaction's current view of a balance: what it has already
-// written, otherwise what is committed. An unknown account reads as zero.
-func (bk *balanceBook) get(account, ccy string) (Balance, error) {
-	if err := requireNonEmpty("account", account); err != nil {
-		return Balance{}, err
-	}
-	if err := requireNonEmpty("ccy", ccy); err != nil {
-		return Balance{}, err
-	}
-	key, err := balanceKey(bk.ctx, account, ccy)
-	if err != nil {
-		return Balance{}, err
-	}
-	if cached, ok := bk.cache[key]; ok {
-		return cached, nil
-	}
-	raw, err := bk.ctx.GetStub().GetState(key)
-	if err != nil {
-		return Balance{}, fmt.Errorf("read balance %s/%s: %w", account, ccy, err)
-	}
-	if raw == nil {
-		return Balance{Account: account, Ccy: ccy}, nil
-	}
-	var b Balance
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return Balance{}, fmt.Errorf("decode balance %s/%s: %w", account, ccy, err)
-	}
-	return b, nil
-}
-
-// put writes a balance to the ledger and to this transaction's own view of it.
-func (bk *balanceBook) put(b Balance) error {
-	if b.Locked > b.Total {
-		// Defensive: every caller below checks its own precondition, so reaching
-		// this means a bug rather than bad input. Fail the transaction instead of
-		// persisting a broken invariant.
-		return fmt.Errorf("invariant violated for %s/%s: locked %d exceeds total %d",
-			b.Account, b.Ccy, b.Locked, b.Total)
-	}
-	key, err := balanceKey(bk.ctx, b.Account, b.Ccy)
-	if err != nil {
-		return err
-	}
-	raw, err := json.Marshal(b)
-	if err != nil {
-		return fmt.Errorf("encode balance %s/%s: %w", b.Account, b.Ccy, err)
-	}
-	if err := bk.ctx.GetStub().PutState(key, raw); err != nil {
-		return fmt.Errorf("write balance %s/%s: %w", b.Account, b.Ccy, err)
-	}
-	bk.cache[key] = b
-	return nil
-}
-
-func (bk *balanceBook) lock(account, ccy string, amount uint64) error {
-	b, err := bk.get(account, ccy)
-	if err != nil {
-		return err
-	}
-	if b.Available() < amount {
-		return fmt.Errorf(
-			"account %s has %d available %s, needs %d",
-			account, b.Available(), ccy, amount)
-	}
-	locked, err := addU64(b.Locked, amount)
-	if err != nil {
-		return err
-	}
-	b.Locked = locked
-	return bk.put(b)
-}
-
-func (bk *balanceBook) release(account, ccy string, amount uint64) error {
-	b, err := bk.get(account, ccy)
-	if err != nil {
-		return err
-	}
-	if b.Locked < amount {
-		return fmt.Errorf("account %s has %d locked %s, cannot release %d", account, b.Locked, ccy, amount)
-	}
-	b.Locked -= amount
-	return bk.put(b)
-}
-
-// settle consumes a lock on the payer and credits the payee, in that order.
-func (bk *balanceBook) settle(payer, payee, ccy string, amount uint64) error {
-	from, err := bk.get(payer, ccy)
-	if err != nil {
-		return err
-	}
-	if from.Locked < amount {
-		return fmt.Errorf("payer %s has %d locked %s, cannot settle %d", payer, from.Locked, ccy, amount)
-	}
-	if from.Total < amount {
-		return fmt.Errorf("payer %s has %d total %s, cannot settle %d", payer, from.Total, ccy, amount)
-	}
-	from.Locked -= amount
-	from.Total -= amount
-	if err := bk.put(from); err != nil {
-		return err
-	}
-
-	to, err := bk.get(payee, ccy)
-	if err != nil {
-		return err
-	}
-	total, err := addU64(to.Total, amount)
-	if err != nil {
-		return fmt.Errorf("credit %s %s: %w", payee, ccy, err)
-	}
-	to.Total = total
-	return bk.put(to)
+	// Issuing is a movement too, debited against a liability account, so the
+	// books still balance after money enters the system. The negative balance
+	// on issuance:<CCY> is exactly the amount outstanding.
+	return newJournal(ctx).post(KindIssue, "issue", IssuanceAccount(ccy), mspID, ccy, amount)
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +563,14 @@ func proofHash(t Transfer) string {
 		t.PayoutCcy,
 		t.PayoutPayeeRef,
 		t.QuoteID,
+		// The rate is part of the economic terms. Anchoring the quote ID
+		// without it would let the recorded rate be altered between prepare
+		// and commit while the hash still matched.
+		t.Quote.OracleID,
+		strconv.FormatUint(t.Quote.RateNum, 10),
+		strconv.FormatUint(t.Quote.RateDen, 10),
+		strconv.FormatUint(t.Quote.MaxSlippageBps, 10),
+		strconv.FormatInt(t.Quote.ExpiresAt, 10),
 		strconv.FormatInt(t.ExpiresAt, 10),
 		strconv.FormatInt(t.CreatedAt, 10),
 		strconv.FormatInt(t.AcceptedAt, 10),
@@ -618,6 +583,51 @@ func proofHash(t Transfer) string {
 		h.Write([]byte(field))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ---------------------------------------------------------------------------
+// Input bounds
+// ---------------------------------------------------------------------------
+
+// Unbounded strings are written to every peer's disk and kept forever, so each
+// one a caller controls is capped and charset-checked. The gateway validates
+// too, but the gateway is not the only client — the CLI talks to the peer
+// directly — so the contract is where this has to hold.
+const (
+	maxIDLen    = 64  // transferID, quoteID, payoutOrg
+	maxPayeeRef = 128 // room for "sha256:" plus a hex digest
+)
+
+// requireID accepts the characters an identifier needs and nothing else. No
+// spaces, no control characters, no composite-key separators.
+func requireID(name, value string, maxLen int) error {
+	if err := requireNonEmpty(name, value); err != nil {
+		return err
+	}
+	if len(value) > maxLen {
+		return fmt.Errorf("%s is %d bytes, the maximum is %d", name, len(value), maxLen)
+	}
+	for _, r := range value {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == ':'
+		if !ok {
+			return fmt.Errorf("%s contains %q; allowed are letters, digits and - _ . :", name, r)
+		}
+	}
+	return nil
+}
+
+// requireCcy accepts an ISO-4217-shaped code: exactly three capital letters.
+func requireCcy(name, value string) error {
+	if len(value) != 3 {
+		return fmt.Errorf("%s %q must be three letters, like AED or INR", name, value)
+	}
+	for _, r := range value {
+		if r < 'A' || r > 'Z' {
+			return fmt.Errorf("%s %q must be three capital letters", name, value)
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -668,14 +678,6 @@ func transferKey(ctx contractapi.TransactionContextInterface, transferID string)
 	key, err := ctx.GetStub().CreateCompositeKey(transferKeyPrefix, []string{transferID})
 	if err != nil {
 		return "", fmt.Errorf("build transfer key: %w", err)
-	}
-	return key, nil
-}
-
-func balanceKey(ctx contractapi.TransactionContextInterface, account, ccy string) (string, error) {
-	key, err := ctx.GetStub().CreateCompositeKey(balanceKeyPrefix, []string{account, ccy})
-	if err != nil {
-		return "", fmt.Errorf("build balance key: %w", err)
 	}
 	return key, nil
 }
