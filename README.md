@@ -21,23 +21,21 @@ Four layers on DRUNIX, NPCI's enhanced fork of Hyperledger Fabric v2.5.x:
 1. **Shared corridor liquidity pool with netting.** Sending institutions and Indian
    payout banks share tokenised INR and foreign-currency deposits. Opposite flows
    are netted in short windows; only net positions settle.
-2. **AI liquidity agent ("Pilot").** Forecasts corridor demand as a *range*, sizes
-   the pool ahead of demand, and proposes top-ups, auctions or intraday repo.
-   **The agent only proposes. A policy chaincode decides.** The agent holds no key
-   that can move money.
-3. **Compliance once, reused everywhere.** KYC and sanctions results are recorded
-   as signed attestations — salted hashes with an issuer and an expiry. Settlement
-   refuses to run without a valid one. **No PII on the ledger**; it stays in an
-   encrypted off-chain vault.
-4. **Sender-programmed payout.** The sender can bind part of a transfer to a
-   purpose, split it across family members, and set a deadline with automatic
-   refund. Modelled on RBI's Special Purpose e₹ concept.
+2. **Liquidity forecasting (Pilot).** A notebook forecasts corridor demand
+   as quantile ranges and compares pool sizes on synthetic flows. Automated
+   top-ups, auctions and intraday repo proposals are planned.
+3. **Compliance attestations.** The settlement chaincode checks signed KYC and
+   sanctions attestations, including expiry and revocation. Attestations refer
+   to beneficiaries by salted hash. The KYC provider and sanctions data are
+   simulated.
+4. **Purpose-bound payouts.** Vouchers support splitting a transfer, enforcing
+   redemption conditions and refunding unused value after expiry. The payout
+   worker uses a simulated rail.
 
-Settlement follows NPCI's cross-chain **two-phase commit**: capture → **accept**
-→ prepare (lock both legs, anchor proof) → verify → commit, or abort with refund
-on timeout. Both legs complete or neither does, which removes Herstatt risk. The
-accept step is what stops one party locking the other's liquidity without
-agreement.
+On the current single-ledger DRUNIX deployment, a transfer follows capture →
+accept → prepare → commit, or abort. Acceptance requires the counterparty's
+agreement before preparation locks liquidity. Commit settles both legs in one
+ledger transaction. The cross-ledger coordinator remains planned.
 
 **Running example, used throughout the docs and the demo:** Ravi in Dubai sends
 2,200 AED. ₹30,000 must reach his sister's college; the rest goes to his mother in
@@ -45,7 +43,7 @@ Madurai over UPI. All data is synthetic.
 
 ## Status
 
-Updated as work lands. **If it is not marked Done, it does not work yet.**
+The table summarizes implementation status and points to tests or recorded demo evidence.
 
 | # | Component | Status | How it is verified |
 |---|---|---|---|
@@ -63,9 +61,9 @@ Updated as work lands. **If it is not marked Done, it does not work yet.**
 | P0.5 | Synthetic corridor data generator | **Done** | `python agent/data/generate.py` — 96,384 rows, deterministic |
 | P0.5 | Quantile forecasting notebook + pool sizing | **Done** | `agent/notebooks/forecast.ipynb` — executed, 12/12 cells, 4 figures, no errors |
 | P1 | Gateway service over the live ledger (Fabric Gateway SDK) | **Done** | `cd services/gateway && npm run check` |
-| P1 | Corridor view — act as any org, watch the contract refuse | **Done** | `npm start` → http://localhost:7700 |
+| P1 | Corridor view — act as any org, watch the contract refuse | **Done** | `GATEWAY_DEV=1 npm start` → http://localhost:7700 |
 | P1 | `ListTransfers` / `ListBalances` ledger queries | **Done** | 189 tests, `go test ./...` |
-| P1 | Netting view in the corridor UI — live window, compression, settled windows | **Done** | `npm start` → http://localhost:7700 |
+| P1 | Netting view in the corridor UI — live window, compression, settled windows | **Done** | `GATEWAY_DEV=1 npm start` → http://localhost:7700 |
 | P1-C | **Event projector** with a checkpoint — a restart replays, it does not lose or duplicate | **Done** | `./network/demo-pipeline.sh` — live restart re-delivered events, applied none twice |
 | P1-C | **Transactional outbox** — read model, checkpoint and queue commit together | **Done** | 27 tests, `cd services/projector && npm test` |
 | P1-C | **Payout worker** with leases, backoff and a dead-letter queue | **Done** | Live: a rejected beneficiary dead-lettered while a healthy payout went through |
@@ -86,8 +84,7 @@ Updated as work lands. **If it is not marked Done, it does not work yet.**
 | P0.2 | `PlatformOrg` as a third organisation on the channel | **Done** | `./network/add-platform-org.sh` — `Org3MSP` is a channel member; **runs no peer**, see note below |
 | — | `PlatformOrg` endorsing peers | **Planned** | Phase 1 — a regulator observer does not endorse |
 | — | Pool deposits/withdrawals, bilateral credit limits, scheduled window closer | **Planned** | The netting half is built; these three are not — see [ROADMAP.md](docs/ROADMAP.md#built-ahead-of-the-plan) |
-| — | Token, policy, attestation, payout contracts | **Planned** | Phase 1 — see [ROADMAP.md](docs/ROADMAP.md) |
-| — | Services, web apps, AI agent, benchmarks | **Planned** | Phase 1 |
+| — | Cross-ledger coordinator, automated liquidity proposals, separate role-specific apps | **Planned** | See [ROADMAP.md](docs/ROADMAP.md) and [agent/README.md](agent/README.md) |
 
 **No throughput, latency or cost figure appears anywhere in this repository.**
 None will until it is measured, and it cannot be measured honestly here: DRUNIX
@@ -183,9 +180,9 @@ capital we do not have and will not assume.
 
 | Real — runs in this repo | Simulated |
 |---|---|
-| DRUNIX network, chaincode, endorsement policies, events, private data | Foreign ledger (second channel), bank core systems |
-| Settlement 2PC, and in Phase 1 netting, policy, attestation and payout logic | UPI / e₹ payout, sanctions list, KYC provider |
-| Forecaster, optimiser, dashboards | FX market feed (signed simulated quotes), **all customer and flow data** |
+| DRUNIX network, chaincode, endorsement policies, events, private data | Foreign ledger and bank core systems are outside the live demo |
+| Single-ledger settlement, netting, policy checks, attestations, vouchers, and payout worker | UPI / e₹ payout, sanctions list, KYC provider |
+| Forecasting notebook, pool-sizing comparison, and corridor dashboard | FX market feed (signed simulated quotes), **all customer and flow data** |
 
 ## Quickstart
 
@@ -195,14 +192,17 @@ capital we do not have and will not assume.
 |---|---|---|
 | Go | 1.27.3 (darwin/arm64) | Needed for the chaincode and its unit tests |
 | Docker + Compose | 29.7.2 / v5.4.0 | Needed only for the live network |
-| Python | 3.12.0 | Needed only for the agent and notebook |
+| Python | 3.12.0 | Used by the notebook, demo scripts, and README verification |
+| Node.js | 22.5+ | Required for the full service stack, including the SQLite-backed projector |
 | jq, git | 1.7.1, 2.55.0 | Required by DRUNIX's `network.sh` |
 
 DRUNIX documents **Linux** as its prerequisite. This repository is being developed
 on macOS arm64; see [`docs/ASSUMPTIONS.md` §6](docs/ASSUMPTIONS.md#6-environment)
 and `network/README.md` for what that means in practice.
 
-### Chaincode tests — no Docker, no network needed
+### Chaincode tests
+
+The tests run without Docker once the Go modules are available.
 
 ```bash
 cd chaincode/settlement
@@ -245,16 +245,16 @@ but not whether they tie out.
 
 ```bash
 cd services/gateway
-npm install
-npm run check     # proves the Gateway SDK can reach DRUNIX
-npm start         # http://localhost:7700
+npm ci
+npm run check                # check access to DRUNIX
+GATEWAY_DEV=1 npm start      # http://127.0.0.1:7700
 ```
 
-Act as SenderOrg, PayoutBankOrg or **PlatformOrg**, and drive a transfer through
-capture → accept → prepare → commit. Nothing is mocked: every figure is read
-from the ledger and every refusal is the chaincode's own message. Switching to
-PlatformOrg and pressing an action shows threat T2.1 happening, rather than
-describing it. See [`services/gateway/README.md`](services/gateway/README.md).
+Complete the live network setup through `./network/setup-fx-compliance.sh` before
+using the corridor view. Local demo mode serves the organisation switcher on
+loopback. Use it to follow a transfer from capture through commit or to inspect
+the ledger as PlatformOrg. See the [gateway README](services/gateway/README.md)
+for bearer-token access and configuration.
 
 ### Forecasting notebook
 
@@ -269,20 +269,14 @@ cd agent && python3 -m venv .venv
 
 ```
 tributary-pilot/
-├── docs/          architecture, settlement flow, threat model, assumptions, roadmap
-├── network/       scripts wrapping the DRUNIX test network (upstream not vendored)
-├── chaincode/     settlement (Phase 0) · token, pool, policy, attestation, payout (Phase 1)
-├── services/      Phase 1 — gateway, fx-oracle, coordinator, payout-adapter, compliance
-├── agent/         AI liquidity agent — data/ generator, notebooks/ forecasting
-├── web/           Phase 1 — sender app, treasury dashboard, regulator view
-└── tests/         adversarial/ and benchmark/ (Caliper)
+├── agent/         synthetic data generator and forecasting notebook
+├── chaincode/     Go settlement contract and unit tests
+├── docs/          architecture, threat model, roadmap, and demo evidence
+├── network/       DRUNIX setup and live demo scripts
+├── scripts/       repository verification
+├── services/      gateway and corridor UI, FX oracle, projector and payout worker, ISO 20022
+└── upstream/      DRUNIX range-query bug report and proposed patch
 ```
-
-The Phase 1 directories are placeholders today. There is deliberately **no
-root `docker-compose.yml`**: in Phase 0 nothing of ours runs in a container —
-the network comes from upstream's own compose files, which `network/up.sh`
-drives and which we do not modify. It arrives with the Phase 1 services, rather
-than as an empty file pretending otherwise.
 
 ## Engineering rules we hold ourselves to
 
